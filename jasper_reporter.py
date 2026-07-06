@@ -10,8 +10,13 @@ Uso: jasper_reporter.exe script.ps1
 
 import re
 import sys
+import os
+import json
+import time
 import requests
 import logging
+import ctypes
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -55,6 +60,7 @@ class PowerShellParser:
         self.headers = {}
         self.body = {}
         self.outfile = None
+        self.ncopias = 0
         self.username = None
         self.password = None
         
@@ -103,6 +109,12 @@ class PowerShellParser:
         if outfile_match:
             self.outfile = outfile_match.group(1)
             logger.info(f"Archivo de salida: {self.outfile}")
+
+        # Extraer $ncopias (opcional)
+        ncopias_match = re.search(r"\$ncopias\s*=\s*['\"]?(-?\d+)['\"]?", content)
+        if ncopias_match:
+            self.ncopias = int(ncopias_match.group(1))
+            logger.info(f"Número de copias configurado: {self.ncopias}")
         
         # Extraer credenciales (si existen)
         username_match = re.search(r"\$username\s*=\s*['\"](.+?)['\"]", content)
@@ -132,6 +144,729 @@ class PowerShellParser:
         return True
 
 
+def get_printers_info():
+    """Obtiene impresoras físicas disponibles y la impresora predeterminada desde Windows"""
+    command = (
+        "Get-CimInstance Win32_Printer | "
+        "Select-Object Name,Default,PortName | ConvertTo-Json -Compress"
+    )
+
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=20,
+            check=False
+        )
+    except Exception as e:
+        logger.error(f"No se pudo consultar impresoras: {e}")
+        return [], None
+
+    if result.returncode != 0 or not result.stdout.strip():
+        logger.warning("No se pudo obtener listado de impresoras")
+        return [], None
+
+    try:
+        data = json.loads(result.stdout.strip())
+    except Exception as e:
+        logger.error(f"Error parseando listado de impresoras: {e}")
+        return [], None
+
+    if isinstance(data, dict):
+        data = [data]
+
+    physical_printers = []
+    default_printer = None
+    for item in data:
+        name = item.get('Name')
+        if not name:
+            continue
+        if item.get('Default'):
+            default_printer = name
+        if is_physical_printer(name, item.get('PortName')):
+            physical_printers.append(name)
+
+    return physical_printers, default_printer
+
+
+def is_spooler_running():
+    """Verifica si el servicio de cola de impresión de Windows está en ejecución"""
+    command = "(Get-Service -Name Spooler).Status"
+
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=10,
+            check=False
+        )
+    except Exception as e:
+        logger.error(f"No se pudo consultar estado de Spooler: {e}")
+        return False
+
+    if result.returncode != 0:
+        logger.warning("No se pudo determinar estado del servicio Spooler")
+        return False
+
+    status = (result.stdout or "").strip().lower()
+    return status == 'running'
+
+
+VIRTUAL_PRINTER_KEYWORDS = [
+    'microsoft print to pdf',
+    'microsoft xps document writer',
+    'onenote',
+    'fax',
+    'nitro pdf',
+    'snagit',
+    'pdf',
+    'xps',
+    'print to file',
+    'pdfcreator',
+    'bullzip',
+    'cutepdf',
+    'dopdf',
+    'adobe pdf',
+    'virtual',
+    'redirected',
+]
+
+VIRTUAL_PRINTER_PORT_KEYWORDS = [
+    'portprompt:',
+    'file:',
+    'nul:',
+    'xpsport:',
+    'pdf:',
+    'adobe',
+    'send to onenote',
+]
+
+
+def is_virtual_printer_name(printer_name):
+    """Detecta impresoras virtuales por nombre"""
+    if not printer_name:
+        return False
+    normalized = printer_name.strip().lower()
+    return any(keyword in normalized for keyword in VIRTUAL_PRINTER_KEYWORDS)
+
+
+def is_virtual_printer_port(port_name):
+    """Detecta impresoras virtuales por puerto de Windows"""
+    if not port_name:
+        return False
+    normalized = str(port_name).strip().lower()
+    return any(keyword in normalized for keyword in VIRTUAL_PRINTER_PORT_KEYWORDS)
+
+
+def is_physical_printer(printer_name, port_name=None):
+    """Indica si la impresora parece ser física y usable para imprimir"""
+    return not is_virtual_printer_name(printer_name) and not is_virtual_printer_port(port_name)
+
+
+def filter_physical_printers(printers):
+    """Devuelve solo impresoras no virtuales (por nombre)"""
+    return [printer for printer in printers if not is_virtual_printer_name(printer)]
+
+
+def build_virtual_printer_skip_message(printer_name, pdf_path=None):
+    """Construye un mensaje claro cuando la impresora objetivo es virtual"""
+    lines = [
+        f'La impresora "{printer_name}" es virtual.',
+        "",
+        "No se puede imprimir en impresoras virtuales (PDF, XPS, OneNote, Fax, etc.) "
+        "porque pueden bloquear la aplicación.",
+        "",
+        "Configure una impresora física como predeterminada en Windows e intente nuevamente.",
+    ]
+    if pdf_path:
+        lines.insert(
+            0,
+            f"El reporte se generó correctamente en:\n{pdf_path}\n"
+        )
+    return "\n".join(lines)
+
+
+def build_printing_skipped_message(reporter, pdf_path):
+    """Construye el mensaje final cuando la impresión fue omitida"""
+    if reporter.virtual_printer_name:
+        return build_virtual_printer_skip_message(reporter.virtual_printer_name, pdf_path)
+
+    lines = [f"Reporte generado correctamente en la ruta:\n{pdf_path}\n"]
+    if reporter.printing_skipped_reason:
+        lines.append(reporter.printing_skipped_reason)
+    else:
+        lines.append("La impresión fue omitida.")
+    return "\n".join(lines)
+
+
+class ProgressNotifier:
+    """Muestra una ventanita de estado usando PowerShell/WinForms sin bloquear el proceso principal"""
+
+    def __init__(self, message, height=120):
+        self.message = message
+        self.height = height
+        self.process = None
+
+    def start(self):
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "Add-Type -AssemblyName System.Drawing;"
+            "$form = New-Object System.Windows.Forms.Form;"
+            "$form.Text = 'JasperReporter';"
+            "$form.StartPosition = 'CenterScreen';"
+            "$form.Size = New-Object System.Drawing.Size(420,"
+            + str(self.height)
+            + ");"
+            "$form.TopMost = $true;"
+            "$form.FormBorderStyle = 'FixedDialog';"
+            "$form.MaximizeBox = $false;"
+            "$form.MinimizeBox = $false;"
+            "$label = New-Object System.Windows.Forms.Label;"
+            "$label.Text = '" + self.message.replace("'", "''") + "';"
+            "$label.AutoSize = $false;"
+            "$label.TextAlign = 'MiddleCenter';"
+            "$label.Dock = 'Fill';"
+            "$label.Font = New-Object System.Drawing.Font('Segoe UI',11);"
+            "$form.Controls.Add($label);"
+            "[void]$form.ShowDialog();"
+        )
+
+        try:
+            self.process = subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    ps_script
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            time.sleep(0.2)
+        except Exception as e:
+            logger.warning(f"No se pudo mostrar ventanita de progreso: {e}")
+            self.process = None
+
+    def stop(self):
+        if not self.process:
+            return
+        try:
+            self.process.terminate()
+            self.process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=2)
+        except Exception:
+            try:
+                self.process.kill()
+            except Exception:
+                pass
+        finally:
+            self.process = None
+            time.sleep(0.3)
+
+
+def show_info_message(message, title="JasperReporter", icon="Information"):
+    """Muestra un mensaje modal usando WinForms"""
+    icon_names = {"Information", "Warning", "Error"}
+    icon_type = icon if icon in icon_names else "Information"
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "[System.Windows.Forms.MessageBox]::Show('"
+        + message.replace("'", "''")
+        + "','"
+        + title.replace("'", "''")
+        + "',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::"
+        + icon_type
+        + ") | Out-Null"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=30,
+            check=False
+        )
+    except Exception as e:
+        logger.warning(f"No se pudo mostrar mensaje informativo: {e}")
+
+
+def run_powershell_dialog(ps_script, timeout=120):
+    """Ejecuta un script PowerShell modal y devuelve la salida estándar"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=timeout,
+            check=False
+        )
+        return (result.stdout or "").strip()
+    except Exception as e:
+        logger.warning(f"Error ejecutando diálogo PowerShell: {e}")
+        return ""
+
+
+def get_default_printer_status_text():
+    """Devuelve texto descriptivo de la impresora predeterminada para mostrar al usuario"""
+    _, default_printer = get_printers_info()
+    if not default_printer:
+        return "Impresora predeterminada: (ninguna configurada)"
+    if is_virtual_printer_name(default_printer):
+        return (
+            f'Impresora predeterminada: "{default_printer}" '
+            "(virtual - al imprimir deberá elegir otra)"
+        )
+    return f'Impresora predeterminada: "{default_printer}"'
+
+
+def ask_print_or_preview(printer_status_text=None):
+    """
+    Pregunta al usuario si desea imprimir o ver el documento.
+    Retorna 'print', 'preview' o None si cancela.
+    """
+    if not printer_status_text:
+        printer_status_text = get_default_printer_status_text()
+
+    question_text = "¿Qué desea hacer con el documento?".replace("'", "''")
+    printer_text = printer_status_text.replace("'", "''")
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "Add-Type -AssemblyName System.Drawing;"
+        "$form = New-Object System.Windows.Forms.Form;"
+        "$form.Text = 'JasperReporter';"
+        "$form.FormBorderStyle = 'FixedDialog';"
+        "$form.MaximizeBox = $false;"
+        "$form.MinimizeBox = $false;"
+        "$form.StartPosition = 'CenterScreen';"
+        "$form.ClientSize = New-Object System.Drawing.Size(520, 190);"
+        "$label = New-Object System.Windows.Forms.Label;"
+        f"$label.Text = '{question_text}';"
+        "$label.AutoSize = $false;"
+        "$label.Width = 480;"
+        "$label.Height = 30;"
+        "$label.Location = New-Object System.Drawing.Point(20, 15);"
+        "$label.TextAlign = 'MiddleCenter';"
+        "$label.Font = New-Object System.Drawing.Font('Segoe UI',11,[System.Drawing.FontStyle]::Bold);"
+        "$form.Controls.Add($label);"
+        "$printerLabel = New-Object System.Windows.Forms.Label;"
+        f"$printerLabel.Text = '{printer_text}';"
+        "$printerLabel.AutoSize = $false;"
+        "$printerLabel.Width = 480;"
+        "$printerLabel.Height = 45;"
+        "$printerLabel.Location = New-Object System.Drawing.Point(20, 50);"
+        "$printerLabel.TextAlign = 'MiddleCenter';"
+        "$printerLabel.Font = New-Object System.Drawing.Font('Segoe UI',10);"
+        "$form.Controls.Add($printerLabel);"
+        "$btnPrint = New-Object System.Windows.Forms.Button;"
+        "$btnPrint.Text = 'Imprimir';"
+        "$btnPrint.Width = 110;"
+        "$btnPrint.Location = New-Object System.Drawing.Point(50, 115);"
+        "$btnPrint.Add_Click({ $form.Tag = 'print'; $form.Close(); });"
+        "$form.Controls.Add($btnPrint);"
+        "$btnView = New-Object System.Windows.Forms.Button;"
+        "$btnView.Text = 'Ver documento';"
+        "$btnView.Width = 110;"
+        "$btnView.Location = New-Object System.Drawing.Point(180, 115);"
+        "$btnView.Add_Click({ $form.Tag = 'preview'; $form.Close(); });"
+        "$form.Controls.Add($btnView);"
+        "$btnCancel = New-Object System.Windows.Forms.Button;"
+        "$btnCancel.Text = 'Cancelar';"
+        "$btnCancel.Width = 110;"
+        "$btnCancel.Location = New-Object System.Drawing.Point(310, 115);"
+        "$btnCancel.Add_Click({ $form.Tag = 'cancel'; $form.Close(); });"
+        "$form.Controls.Add($btnCancel);"
+        "$form.CancelButton = $btnCancel;"
+        "[void]$form.ShowDialog();"
+        "Write-Output $form.Tag"
+    )
+    choice = run_powershell_dialog(ps_script)
+    if choice in ('print', 'preview'):
+        return choice
+    return None
+
+
+def ask_user_for_printer_gui(physical_printers, virtual_printer_name=None):
+    """Muestra un diálogo WinForms para elegir una impresora física"""
+    physical_printers = filter_physical_printers(list(physical_printers or []))
+    if not physical_printers:
+        return None
+
+    printers_json = json.dumps(physical_printers, ensure_ascii=False).replace("'", "''")
+    if virtual_printer_name:
+        label_text = (
+            f'La impresora predeterminada "{virtual_printer_name}" es virtual '
+            "y no puede usarse. Seleccione una impresora física:"
+        ).replace("'", "''")
+    else:
+        label_text = "Seleccione la impresora:".replace("'", "''")
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "Add-Type -AssemblyName System.Drawing;"
+        f"$printers = '{printers_json}' | ConvertFrom-Json;"
+        "$form = New-Object System.Windows.Forms.Form;"
+        "$form.Text = 'Seleccionar impresora';"
+        "$form.FormBorderStyle = 'FixedDialog';"
+        "$form.MaximizeBox = $false;"
+        "$form.MinimizeBox = $false;"
+        "$form.StartPosition = 'CenterScreen';"
+        "$form.ClientSize = New-Object System.Drawing.Size(480, 210);"
+        "$label = New-Object System.Windows.Forms.Label;"
+        f"$label.Text = '{label_text}';"
+        "$label.AutoSize = $false;"
+        "$label.Width = 440;"
+        "$label.Height = 60;"
+        "$label.Location = New-Object System.Drawing.Point(20, 15);"
+        "$form.Controls.Add($label);"
+        "$combo = New-Object System.Windows.Forms.ComboBox;"
+        "$combo.DropDownStyle = 'DropDownList';"
+        "$combo.Width = 440;"
+        "$combo.Location = New-Object System.Drawing.Point(20, 85);"
+        "foreach ($printer in $printers) { [void]$combo.Items.Add($printer) };"
+        "if ($combo.Items.Count -gt 0) { $combo.SelectedIndex = 0 };"
+        "$form.Controls.Add($combo);"
+        "$btnOk = New-Object System.Windows.Forms.Button;"
+        "$btnOk.Text = 'Imprimir';"
+        "$btnOk.Width = 100;"
+        "$btnOk.Location = New-Object System.Drawing.Point(240, 140);"
+        "$btnOk.Add_Click({ if ($combo.SelectedItem) { $form.Tag = $combo.SelectedItem.ToString(); $form.Close() } });"
+        "$form.Controls.Add($btnOk);"
+        "$btnCancel = New-Object System.Windows.Forms.Button;"
+        "$btnCancel.Text = 'Cancelar';"
+        "$btnCancel.Width = 100;"
+        "$btnCancel.Location = New-Object System.Drawing.Point(360, 140);"
+        "$btnCancel.Add_Click({ $form.Close() });"
+        "$form.Controls.Add($btnCancel);"
+        "$form.AcceptButton = $btnOk;"
+        "[void]$form.ShowDialog();"
+        "Write-Output $form.Tag"
+    )
+    selected = run_powershell_dialog(ps_script)
+    return selected or None
+
+
+def open_pdf_document(pdf_path):
+    """Abre el PDF con la aplicación predeterminada de Windows"""
+    abs_pdf_path = str(Path(pdf_path).resolve())
+    if not Path(abs_pdf_path).exists():
+        logger.error(f"No existe el archivo PDF para abrir: {abs_pdf_path}")
+        print(f"✗ No se encontró el archivo PDF: {abs_pdf_path}")
+        return False
+
+    try:
+        os.startfile(abs_pdf_path)
+        logger.info(f"Documento abierto en visor predeterminado: {abs_pdf_path}")
+        print(f"✓ Documento abierto: {abs_pdf_path}")
+        return True
+    except Exception as e:
+        logger.error(f"Error al abrir el documento: {e}", exc_info=True)
+        print(f"✗ No se pudo abrir el documento: {e}")
+        return False
+
+
+def resolve_printer_for_printing(reporter):
+    """
+    Determina la impresora física a usar.
+    Si la predeterminada es virtual, solicita selección mediante diálogo.
+    """
+    if not is_spooler_running():
+        reporter.printing_skipped_reason = (
+            "El servicio Cola de impresión (Spooler) está detenido."
+        )
+        print("⚠ El servicio Cola de impresión (Spooler) está detenido. Se omite la impresión.")
+        logger.warning("Spooler detenido. Se omite impresión.")
+        return None
+
+    physical_printers, default_printer = get_printers_info()
+
+    if not physical_printers:
+        reporter.no_physical_printers = True
+        reporter.printing_skipped_reason = "No se encontraron impresoras físicas disponibles."
+        print("✗ No hay impresoras físicas disponibles. Se omite la impresión.")
+        logger.warning("No hay impresoras físicas disponibles para imprimir")
+        return None
+
+    if default_printer and not is_virtual_printer_name(default_printer):
+        print(f"Impresora predeterminada detectada: {default_printer}")
+        logger.info(f"Impresora predeterminada: {default_printer}")
+        return default_printer
+
+    if default_printer and is_virtual_printer_name(default_printer):
+        reporter.virtual_printer_name = default_printer
+        print(f"⚠ La impresora predeterminada \"{default_printer}\" es virtual.")
+        logger.warning(f"Impresora predeterminada virtual: {default_printer}")
+        selected = ask_user_for_printer_gui(physical_printers, default_printer)
+        if selected:
+            reporter.virtual_printer_name = None
+            reporter.printing_skipped_reason = None
+        else:
+            reporter.printing_skipped_reason = (
+                f'No se seleccionó impresora física. '
+                f'La predeterminada "{default_printer}" es virtual.'
+            )
+        return selected
+
+    print("No se detectó impresora predeterminada. Se solicitará selección.")
+    selected = ask_user_for_printer_gui(physical_printers)
+    if not selected:
+        reporter.printing_skipped_reason = "No se seleccionó impresora física."
+    return selected
+
+
+def process_document_after_generation(reporter):
+    """Pregunta imprimir o ver, y ejecuta la acción elegida por el usuario"""
+    printer_status = get_default_printer_status_text()
+    choice = ask_print_or_preview(printer_status)
+    if choice is None:
+        print("Operación cancelada por el usuario.")
+        logger.info("Usuario canceló la acción post-generación")
+        return
+
+    if choice == 'preview':
+        open_pdf_document(reporter.outfile)
+        return
+
+    reporter.user_chose_print = True
+    copies = reporter.ncopias if reporter.ncopias > 0 else 1
+    logger.info(f"Usuario eligió imprimir {copies} copia(s)")
+
+    selected_printer = resolve_printer_for_printing(reporter)
+    if not selected_printer:
+        print("✗ No se seleccionó impresora. Se omite la impresión.")
+        logger.warning("Impresión omitida: no hay impresora seleccionada")
+        return
+
+    print(f"Enviando {copies} copia(s) a impresora: {selected_printer}")
+    printing_notifier = ProgressNotifier(
+        f"Imprimiendo...\n\nImpresora:\n{selected_printer}",
+        height=150
+    )
+    printing_notifier.start()
+    try:
+        printed_ok = print_pdf_windows(
+            pdf_path=reporter.outfile,
+            copies=copies,
+            printer_name=selected_printer
+        )
+    finally:
+        printing_notifier.stop()
+
+    if printed_ok:
+        reporter.printing_skipped_reason = None
+        print("✓ Documento enviado a impresión")
+        logger.info("Documento enviado a impresión correctamente")
+    else:
+        reporter.printing_skipped_reason = "No se pudo enviar el documento a impresión."
+        print("✗ No se pudo enviar el documento a impresión")
+        logger.error("Falló el envío del documento a impresión")
+
+
+def looks_like_missing_report(status_code, response_text, response_headers=None):
+    """Detecta si la respuesta sugiere que el reporte/plantilla no existe"""
+    if status_code == 404:
+        return True
+
+    if response_headers:
+        jasper_error = str(response_headers.get('JasperServerError', '')).strip().lower()
+        if jasper_error == 'true':
+            return True
+
+    if not response_text:
+        return False
+
+    lowered = response_text.lower()
+    patterns = [
+        'resource not found',
+        'report unit',
+        'reportunit',
+        'not found',
+        'does not exist',
+        'no existe',
+        'jasperservererrorpage',
+        'jasperreports server error page',
+        'jasperserver error page',
+        'resource is not available',
+        'could not find',
+        'unable to locate'
+    ]
+
+    return any(pattern in lowered for pattern in patterns)
+
+
+def find_sumatra_exe():
+    """Busca SumatraPDF.exe en ubicaciones comunes"""
+    candidates = []
+
+    # 1) Misma carpeta del ejecutable/script
+    current_exe_dir = Path(sys.executable).resolve().parent
+    current_script_dir = Path(__file__).resolve().parent
+    candidates.append(current_exe_dir / 'SumatraPDF.exe')
+    candidates.append(current_script_dir / 'SumatraPDF.exe')
+
+    # 2) Ubicaciones típicas de instalación
+    candidates.extend([
+        Path(r"C:\Program Files\SumatraPDF\SumatraPDF.exe"),
+        Path(r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe")
+    ])
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    return None
+
+
+def find_prnpdf_exe():
+    """Busca prnpdf.exe en ubicaciones comunes"""
+    candidates = []
+
+    current_exe_dir = Path(sys.executable).resolve().parent
+    current_script_dir = Path(__file__).resolve().parent
+    current_working_dir = Path.cwd().resolve()
+
+    candidates.append(current_exe_dir / 'prnpdf.exe')
+    candidates.append(current_script_dir / 'prnpdf.exe')
+    candidates.append(current_working_dir / 'prnpdf.exe')
+
+    clarion_root = os.environ.get('CLARION_ROOT')
+    if clarion_root:
+        candidates.append(Path(clarion_root) / 'prnpdf.exe')
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    return None
+
+
+def print_pdf_with_prnpdf(pdf_path, copies=1, printer_name=None):
+    """Imprime PDF usando prnpdf.exe (compatibilidad con entornos Clarion)"""
+    prnpdf_exe = find_prnpdf_exe()
+    if not prnpdf_exe:
+        logger.info("prnpdf.exe no encontrado.")
+        return False
+
+    command = [prnpdf_exe]
+    if printer_name:
+        command.extend(["-print-to", printer_name])
+    command.extend(["-print-settings", f"{copies}x", "-silent", str(pdf_path)])
+
+    logger.info(f"Imprimiendo con prnpdf.exe: {prnpdf_exe}")
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=120,
+            check=False
+        )
+        if result.returncode == 0:
+            logger.info("prnpdf.exe envió el trabajo de impresión correctamente")
+            return True
+
+        logger.error(
+            f"prnpdf.exe devolvió código {result.returncode}. "
+            f"stdout='{(result.stdout or '').strip()}', stderr='{(result.stderr or '').strip()}'"
+        )
+        return False
+    except Exception as e:
+        logger.error(f"Error ejecutando prnpdf.exe: {e}", exc_info=True)
+        return False
+
+
+def print_pdf_with_sumatra(pdf_path, copies=1, printer_name=None):
+    """Imprime PDF usando SumatraPDF (más estable en entornos RDP)"""
+    sumatra_exe = find_sumatra_exe()
+    if not sumatra_exe:
+        logger.info("SumatraPDF no encontrado. Se usará fallback de Windows.")
+        return False
+
+    command = [sumatra_exe]
+    if printer_name:
+        command.extend(["-print-to", printer_name])
+    command.extend(["-print-settings", f"{copies}x", "-silent", str(pdf_path)])
+
+    logger.info(f"Imprimiendo con SumatraPDF: {sumatra_exe}")
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            timeout=120,
+            check=False
+        )
+        if result.returncode == 0:
+            logger.info("SumatraPDF envió el trabajo de impresión correctamente")
+            return True
+
+        logger.error(
+            f"SumatraPDF devolvió código {result.returncode}. "
+            f"stdout='{(result.stdout or '').strip()}', stderr='{(result.stderr or '').strip()}'"
+        )
+        return False
+    except Exception as e:
+        logger.error(f"Error ejecutando SumatraPDF: {e}", exc_info=True)
+        return False
+
+
+def print_pdf_windows(pdf_path, copies=1, printer_name=None):
+    """Envía un PDF a impresión (prnpdf -> SumatraPDF -> ShellExecute)"""
+    if copies <= 0:
+        return True
+
+    abs_pdf_path = str(Path(pdf_path).resolve())
+    if not Path(abs_pdf_path).exists():
+        logger.error(f"No existe el archivo PDF para imprimir: {abs_pdf_path}")
+        return False
+
+    if printer_name and is_virtual_printer_name(printer_name):
+        logger.warning(f"Impresora virtual detectada y omitida: {printer_name}")
+        print(f"✗ La impresora \"{printer_name}\" es virtual. No se puede imprimir en ella.")
+        return False
+
+    # Intento preferente 1: prnpdf.exe
+    if print_pdf_with_prnpdf(abs_pdf_path, copies=copies, printer_name=printer_name):
+        return True
+
+    # Intento preferente 2: SumatraPDF
+    if print_pdf_with_sumatra(abs_pdf_path, copies=copies, printer_name=printer_name):
+        return True
+
+    verb = "printto" if printer_name else "print"
+    params = f'"{printer_name}"' if printer_name else None
+
+    for _ in range(copies):
+        try:
+            result = ctypes.windll.shell32.ShellExecuteW(None, verb, abs_pdf_path, params, None, 0)
+            if result <= 32:
+                logger.error(f"Error al enviar a impresión. Código ShellExecute: {result}")
+                return False
+            time.sleep(1)
+        except Exception as e:
+            logger.error(f"Excepción al enviar a impresión: {e}", exc_info=True)
+            return False
+
+    return True
+
+
 class JasperReporter:
     """Cliente para generar reportes desde JasperServer"""
     
@@ -145,7 +880,7 @@ class JasperReporter:
     FALLBACK_USERNAME = 'jasperadmin'
     FALLBACK_PASSWORD = 'jasperadmin'
     
-    def __init__(self, uri, method, headers, body, outfile, username=None, password=None):
+    def __init__(self, uri, method, headers, body, outfile, username=None, password=None, ncopias=0):
         self.uri = uri
         self.method = method
         self.headers = headers
@@ -153,6 +888,22 @@ class JasperReporter:
         self.outfile = Path(outfile)
         self.username = username
         self.password = password
+        self.ncopias = ncopias
+        self.no_physical_printers = False
+        self.printing_skipped_reason = None
+        self.virtual_printer_name = None
+        self.user_chose_print = False
+        self.missing_report_detected = False
+        report_unit = str(self.body.get('reportUnit', '')).strip()
+        parent_folder = str(self.body.get('ParentFolderUri', '')).strip()
+        requested_target = report_unit if report_unit else '(no informado en el script)'
+
+        self.missing_report_message = (
+            "La plantilla o el reporte no existe o no está configurado.\n\n"
+            f"Plantilla solicitada: {requested_target}\n"
+            f"Carpeta: {parent_folder if parent_folder else '(no informada)'}\n\n"
+            "Verifica reportUnit y ParentFolderUri en JasperStudio/JasperServer."
+        )
     
     def generate_report(self):
         """
@@ -296,6 +1047,13 @@ class JasperReporter:
                     logger.error("No encontrado - verifica la ruta del reporte")
                 elif status_code == 500:
                     logger.error("Error interno del servidor JasperServer")
+
+                if looks_like_missing_report(status_code, response.text, response.headers):
+                    self.missing_report_detected = True
+                    logger.error("La plantilla o el reporte no existe o no está configurado")
+                    print("✗ La plantilla o el reporte no existe o no está configurado.")
+                    print(f"✗ Plantilla solicitada: {self.body.get('reportUnit', '(no informada)')}")
+                    print("✗ Verifica reportUnit y ParentFolderUri en JasperStudio/JasperServer.")
             
             # SIEMPRE guardar la respuesta para análisis (temporal para debug)
             debug_file = self.outfile.parent / f"response_debug_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
@@ -363,6 +1121,14 @@ class JasperReporter:
                         print(f"ℹ Respuesta del servidor guardada en: {error_file}")
                     except:
                         pass
+
+                    if looks_like_missing_report(status_code, response.text, response.headers):
+                        self.missing_report_detected = True
+                        logger.error("La plantilla o el reporte no existe o no está configurado")
+                        print("✗ La plantilla o el reporte no existe o no está configurado.")
+                        print(f"✗ Plantilla solicitada: {self.body.get('reportUnit', '(no informada)')}")
+                        print("✗ Verifica reportUnit y ParentFolderUri en JasperStudio/JasperServer.")
+                        return self.HTTP_ERROR
                     
                     logger.warning(f"Content-Type incorrecto: '{content_type}' (se esperaba 'application/pdf')")
                     logger.warning(f"Tamaño de respuesta: {len(response.content)} bytes")
@@ -378,6 +1144,14 @@ class JasperReporter:
                     print(f"✗ El servidor no devolvió un PDF. Revisa el archivo de error guardado.")
                     return self.WRONG_CONTENT_TYPE
             else:
+                if looks_like_missing_report(status_code, response.text, response.headers):
+                    self.missing_report_detected = True
+                    logger.error("La plantilla o el reporte no existe o no está configurado")
+                    print("✗ La plantilla o el reporte no existe o no está configurado.")
+                    print(f"✗ Plantilla solicitada: {self.body.get('reportUnit', '(no informada)')}")
+                    print("✗ Verifica reportUnit y ParentFolderUri en JasperStudio/JasperServer.")
+                    return self.HTTP_ERROR
+
                 logger.error(f"Error HTTP {status_code}: {response.reason}")
                 print(f"✗ Error HTTP {status_code}: {response.reason}")
                 return self.HTTP_ERROR
@@ -438,10 +1212,15 @@ def main():
         print(f"Headers: {len(parser.headers)} header(s)")
         print(f"Body:    {len(parser.body)} parámetro(s)")
         print(f"Output:  {parser.outfile}\n")
+        print(f"Copias:  {parser.ncopias}\n")
         
         # Generar reporte
-        print("Generando reporte...")
+        print("Generando reporte, por favor espere...")
         logger.info("Iniciando generación de reporte...")
+
+        notifier = ProgressNotifier("Generando reporte, por favor espere...")
+        notifier.start()
+
         reporter = JasperReporter(
             uri=parser.uri,
             method=parser.method,
@@ -449,10 +1228,33 @@ def main():
             body=parser.body,
             outfile=parser.outfile,
             username=parser.username,
-            password=parser.password
+            password=parser.password,
+            ncopias=parser.ncopias
         )
-        
-        exit_code = reporter.generate_report()
+
+        try:
+            exit_code = reporter.generate_report()
+        finally:
+            notifier.stop()
+
+        if exit_code == 0:
+            try:
+                process_document_after_generation(reporter)
+            except Exception as e:
+                print("✗ Ocurrió un error al procesar el documento, pero el PDF se generó correctamente.")
+                logger.error(f"Error inesperado post-generación: {e}", exc_info=True)
+
+        if exit_code != 0 and reporter.missing_report_detected:
+            show_info_message(reporter.missing_report_message)
+
+        if exit_code == 0 and reporter.user_chose_print and (
+            reporter.no_physical_printers or reporter.printing_skipped_reason
+        ):
+            show_info_message(
+                build_printing_skipped_message(reporter, parser.outfile),
+                title="Impresión no realizada",
+                icon="Warning" if reporter.virtual_printer_name else "Information",
+            )
         
         logger.info(f"Proceso finalizado con código: {exit_code}")
         logger.info("=" * 70)

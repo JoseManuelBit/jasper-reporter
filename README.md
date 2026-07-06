@@ -75,7 +75,17 @@ $body.Add("_flowId", "viewReportFlow")
 $body.Add("ParamName", "valor")
 # ... más parámetros ...
 $outfile = 'C:\ruta\salida.pdf'
+$ncopias = 1
 ```
+
+`$ncopias` es opcional. Si es mayor a 0, el programa envía el PDF a impresión:
+
+- Si existe impresora predeterminada, imprime directamente allí.
+- Si no existe impresora predeterminada, solicita seleccionar una entre las disponibles.
+- Usa `prnpdf.exe` como método preferente de impresión (si está disponible, compatible con Clarion).
+- Luego intenta con `SumatraPDF.exe` si está disponible.
+- Si ninguno está disponible o falla, usa método de respaldo de Windows.
+- Para evitar bloqueos, las impresoras virtuales (PDF/XPS/OneNote/Fax, etc.) se omiten por defecto y se priorizan impresoras físicas.
 
 ## Estructura del Proyecto
 
@@ -109,7 +119,7 @@ Headers: 1 header(s)
 Body:    6 parámetro(s)
 Output:  C:\AFIPTEMP\IMP_CHEQUE001_20250806_0013.pdf
 
-Generando reporte...
+Generando reporte, por favor espere...
 ✓ Reporte generado exitosamente: C:\AFIPTEMP\IMP_CHEQUE001_20250806_0013.pdf
 
 Código de salida: 0
@@ -121,6 +131,8 @@ Código de salida: 0
 - **Manejo robusto de errores**: Valida parámetros y captura excepciones
 - **Timeout configurable**: 5 minutos por defecto para reportes grandes
 - **Creación de directorios**: Crea automáticamente carpetas de salida si no existen
+- **Mensaje de progreso**: Muestra aviso en pantalla mientras se genera el reporte
+- **Manejo de Spooler**: Si la cola de impresión está detenida, informa y omite impresión sin cerrar el programa
 
 ## Autenticación
 
